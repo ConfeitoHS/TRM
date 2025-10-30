@@ -1,0 +1,7 @@
+data/
+__pycache__
+__MACOSX/
+.DS_Store
+checkpoints/
+wandb/
+outputs/

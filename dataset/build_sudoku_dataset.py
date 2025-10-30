@@ -1,33 +1,17 @@
-from typing import Optional
 import os
 import csv
-import json
-import numpy as np
-
-from argdantic import ArgParser
-from pydantic import BaseModel
-from tqdm import tqdm
+from argparse import ArgumentParser
 from huggingface_hub import hf_hub_download
+import numpy as np
+from tqdm import tqdm
 
-from common import PuzzleDatasetMetadata
-
-
-cli = ArgParser()
-
-
-class DataProcessConfig(BaseModel):
-    source_repo: str = "sapientinc/sudoku-extreme"
-    output_dir: str = "data/sudoku-extreme-full"
-
-    subsample_size: Optional[int] = None
-    min_difficulty: Optional[int] = None
-    num_aug: int = 0
+repository_path = "sapientinc/sudoku-extreme"
 
 
 def shuffle_sudoku(board: np.ndarray, solution: np.ndarray):
     # Create a random digit mapping: a permutation of 1..9, with zero (blank) unchanged
     digit_map = np.pad(np.random.permutation(np.arange(1, 10)), (1, 0))
-    
+
     # Randomly decide whether to transpose.
     transpose_flag = np.random.rand() < 0.5
 
@@ -57,41 +41,38 @@ def shuffle_sudoku(board: np.ndarray, solution: np.ndarray):
     return apply_transformation(board), apply_transformation(solution)
 
 
-def convert_subset(set_name: str, config: DataProcessConfig):
+def convert_subset(split, output_dir, subsample_size=None, num_augments=0):
     # Read CSV
     inputs = []
     labels = []
-    
-    with open(hf_hub_download(config.source_repo, f"{set_name}.csv", repo_type="dataset"), newline="") as csvfile:
+
+    with open(hf_hub_download(repository_path, f"{split}.csv", repo_type="dataset"), newline="") as csvfile:
         reader = csv.reader(csvfile)
         next(reader)  # Skip header
         for source, q, a, rating in reader:
-            if (config.min_difficulty is None) or (int(rating) >= config.min_difficulty):
-                assert len(q) == 81 and len(a) == 81
-                
-                inputs.append(np.frombuffer(q.replace('.', '0').encode(), dtype=np.uint8).reshape(9, 9) - ord('0'))
-                labels.append(np.frombuffer(a.encode(), dtype=np.uint8).reshape(9, 9) - ord('0'))
+            assert len(q) == 81 and len(a) == 81
+
+            inputs.append(np.frombuffer(q.replace('.', '0').encode(), dtype=np.uint8).reshape(9, 9) - ord('0'))
+            labels.append(np.frombuffer(a.encode(), dtype=np.uint8).reshape(9, 9) - ord('0'))
 
     # If subsample_size is specified for the training set,
     # randomly sample the desired number of examples.
-    if set_name == "train" and config.subsample_size is not None:
+    if split == "train" and subsample_size is not None:
         total_samples = len(inputs)
-        if config.subsample_size < total_samples:
-            indices = np.random.choice(total_samples, size=config.subsample_size, replace=False)
+        if subsample_size < total_samples:
+            indices = np.random.choice(total_samples, size=subsample_size, replace=False)
             inputs = [inputs[i] for i in indices]
             labels = [labels[i] for i in indices]
 
     # Generate dataset
-    num_augments = config.num_aug if set_name == "train" else 0
-
-    results = {k: [] for k in ["inputs", "labels", "puzzle_identifiers", "puzzle_indices", "group_indices"]}
+    results = {k: [] for k in ["inputs", "labels", "puzzle_indices", "group_indices"]}
     puzzle_id = 0
     example_id = 0
-    
+
     results["puzzle_indices"].append(0)
     results["group_indices"].append(0)
-    
-    for orig_inp, orig_out in zip(tqdm(inputs), labels):
+
+    for orig_inp, orig_out in tqdm(zip(inputs, labels), total=len(inputs), desc=split):
         for aug_idx in range(1 + num_augments):
             # First index is not augmented
             if aug_idx == 0:
@@ -104,29 +85,33 @@ def convert_subset(set_name: str, config: DataProcessConfig):
             results["labels"].append(out)
             example_id += 1
             puzzle_id += 1
-            
+
             results["puzzle_indices"].append(example_id)
-            results["puzzle_identifiers"].append(0)
-            
+
         # Push group
         results["group_indices"].append(puzzle_id)
-        
+
     # To Numpy
     def _seq_to_numpy(seq):
         arr = np.concatenate(seq).reshape(len(seq), -1)
-        
+
         assert np.all((arr >= 0) & (arr <= 9))
-        return arr + 1
-    
+        # return arr + 1
+        return arr
+
     results = {
         "inputs": _seq_to_numpy(results["inputs"]),
         "labels": _seq_to_numpy(results["labels"]),
-        
         "group_indices": np.array(results["group_indices"], dtype=np.int32),
         "puzzle_indices": np.array(results["puzzle_indices"], dtype=np.int32),
-        "puzzle_identifiers": np.array(results["puzzle_identifiers"], dtype=np.int32),
     }
 
+    print(f"Save {len(results['inputs'])} {split} data to {output_dir}")
+
+    os.makedirs(output_dir, exist_ok=True)
+    np.save(os.path.join(output_dir, f'{split}_data.npy'), results)
+
+    '''
     # Metadata
     metadata = PuzzleDatasetMetadata(
         seq_len=81,
@@ -144,24 +129,24 @@ def convert_subset(set_name: str, config: DataProcessConfig):
     # Save metadata as JSON.
     save_dir = os.path.join(config.output_dir, set_name)
     os.makedirs(save_dir, exist_ok=True)
-    
+
     with open(os.path.join(save_dir, "dataset.json"), "w") as f:
         json.dump(metadata.model_dump(), f)
-        
+
     # Save data
     for k, v in results.items():
         np.save(os.path.join(save_dir, f"all__{k}.npy"), v)
-        
-    # Save IDs mapping (for visualization only)
-    with open(os.path.join(config.output_dir, "identifiers.json"), "w") as f:
-        json.dump(["<blank>"], f)
-
-
-@cli.command(singleton=True)
-def preprocess_data(config: DataProcessConfig):
-    convert_subset("train", config)
-    convert_subset("test", config)
+    '''
 
 
 if __name__ == "__main__":
-    cli()
+    parser = ArgumentParser()
+
+    parser.add_argument('--subsample_size', type=int, default=1000)
+    parser.add_argument('--num_aug', type=int, default=1000)
+    parser.add_argument('--output_dir', type=str, default="data/sudoku")
+
+    args = parser.parse_args()
+
+    # convert_subset('train', args.output_dir, subsample_size=args.subsample_size, num_augments=args.num_aug)
+    convert_subset('test', args.output_dir)
