@@ -131,9 +131,7 @@ class TinyRecursionModelInner(nn.Module):
                                             self.config.hidden_size,
                                             init_std=embed_init_std,
                                             cast_to=self.forward_dtype)
-        # Two separate output heads for dual arithmetic results
-        self.lm_head_1 = CastedLinear(self.config.hidden_size, self.config.vocab_size, bias=False)
-        self.lm_head_2 = CastedLinear(self.config.hidden_size, self.config.vocab_size, bias=False)
+        self.lm_head = CastedLinear(self.config.hidden_size, self.config.vocab_size, bias=False)
         self.q_head = CastedLinear(self.config.hidden_size, 2, bias=True)
 
         if self.config.puzzle_emb_len == 0:
@@ -208,7 +206,7 @@ class TinyRecursionModelInner(nn.Module):
             z_L=torch.where(reset_flag.view(-1, 1, 1), self.L_init, carry.z_L),
         )
 
-    def forward(self, carry: TinyRecursionModelInnerCarry, batch: Dict[str, torch.Tensor]) -> Tuple[TinyRecursionModelInnerCarry, Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]:
+    def forward(self, carry: TinyRecursionModelInnerCarry, batch: Dict[str, torch.Tensor]) -> Tuple[TinyRecursionModelInnerCarry, torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         seq_info = dict(
             cos_sin=self.rotary_emb() if hasattr(self, "rotary_emb") else None,
         )
@@ -232,13 +230,11 @@ class TinyRecursionModelInner(nn.Module):
         # LM Outputs
         new_carry = TinyRecursionModelInnerCarry(z_H=z_H.detach(), z_L=z_L.detach())  # New carry no grad
 
-        # Two separate outputs for dual arithmetic results
-        output_1 = self.lm_head_1(z_H)[:, self.puzzle_emb_len:]
-        output_2 = self.lm_head_2(z_H)[:, self.puzzle_emb_len:]
+        output = self.lm_head(z_H)[:, self.puzzle_emb_len:]
 
         q_logits = self.q_head(z_H[:, 0]).to(torch.float32) # Q-head; uses the first puzzle_emb position
 
-        return new_carry, (output_1, output_2), (q_logits[..., 0], q_logits[..., 1])
+        return new_carry, output, (q_logits[..., 0], q_logits[..., 1])
 
 
 class TinyRecursionModel(nn.Module):
@@ -272,11 +268,10 @@ class TinyRecursionModel(nn.Module):
         new_current_data = {k: torch.where(carry.halted.view((-1,) + (1,) * (batch[k].ndim - 1)), batch[k], v) for k, v
                             in carry.current_data.items()}
 
-        new_inner_carry, (logits_1, logits_2), (q_halt_logits, q_continue_logits) = self.inner(new_inner_carry, new_current_data)
+        new_inner_carry, logits, (q_halt_logits, q_continue_logits) = self.inner(new_inner_carry, new_current_data)
 
         outputs = {
-            "logits_1": logits_1,
-            "logits_2": logits_2,
+            "logits": logits,
             "q_halt_logits": q_halt_logits,
             "q_continue_logits": q_continue_logits
         }
@@ -309,7 +304,7 @@ class TinyRecursionModel(nn.Module):
                     # NOTE: No replay buffer and target networks for computing target Q-value.
                     # As batch_size is large, there're many parallel envs.
                     # Similar concept as PQN https://arxiv.org/abs/2407.04811
-                    _, _, (next_q_halt_logits, next_q_continue_logits) = self.inner(new_inner_carry,
+                    _, _, (next_q_halt_logits, next_q_continue_logits), _, _ = self.inner(new_inner_carry,
                                                                                           new_current_data)
                     outputs["target_q_continue"] = torch.sigmoid(torch.where(is_last_step, next_q_halt_logits,
                                                                              torch.maximum(next_q_halt_logits,
@@ -365,19 +360,15 @@ class ACTLossHead(nn.Module):
         labels = new_carry.current_data["labels"]
 
         with torch.no_grad():
-            # Preds for both outputs
-            outputs["preds_1"] = torch.argmax(outputs["logits_1"], dim=-1)
-            outputs["preds_2"] = torch.argmax(outputs["logits_2"], dim=-1)
+            # Preds
+            outputs["preds"] = torch.argmax(outputs["logits"], dim=-1)
 
-            # Correctness - we'll use the first output for now, but this should be customized based on your needs
+            # Correctness
             mask = (labels != IGNORE_LABEL_ID)
             loss_counts = mask.sum(-1)
             loss_divisor = loss_counts.clamp_min(1).unsqueeze(-1)  # Avoid NaNs in division
 
-            # For now, consider sequence correct if either output is correct
-            is_correct_1 = mask & (torch.argmax(outputs["logits_1"], dim=-1) == labels)
-            is_correct_2 = mask & (torch.argmax(outputs["logits_2"], dim=-1) == labels)
-            is_correct = is_correct_1 & is_correct_2  # Either output is correct
+            is_correct = mask & (torch.argmax(outputs["logits"], dim=-1) == labels)
             seq_is_correct = is_correct.sum(-1) == loss_counts
 
             # Metrics (halted)
@@ -392,22 +383,16 @@ class ACTLossHead(nn.Module):
                 "steps": torch.where(valid_metrics, new_carry.steps, 0).sum(),
             }
 
-        # Losses for both outputs
-        lm_loss_1 = (stablemax_cross_entropy(outputs["logits_1"], labels, ignore_index=IGNORE_LABEL_ID,
-                                valid_mask=mask) / loss_divisor).sum()
-        lm_loss_2 = (stablemax_cross_entropy(outputs["logits_2"], labels, ignore_index=IGNORE_LABEL_ID,
-                                valid_mask=mask) / loss_divisor).sum()
+        # Losses
 
-        # Sum of losses from both arithmetic results
-        lm_loss = (lm_loss_1 + lm_loss_2)/2
+        lm_loss = (stablemax_cross_entropy(outputs["logits"], labels, ignore_index=IGNORE_LABEL_ID,
+                                valid_mask=mask) / loss_divisor).sum()
 
         q_halt_loss = F.binary_cross_entropy_with_logits(outputs["q_halt_logits"],
                                                          seq_is_correct.to(outputs["q_halt_logits"].dtype),
                                                          reduction="sum")
         metrics.update({
             "lm_loss": lm_loss.detach(),
-            "lm_loss_1": lm_loss_1.detach(),
-            "lm_loss_2": lm_loss_2.detach(),
             "q_halt_loss": q_halt_loss.detach(),
         })
         # Q continue (bootstrapping target loss); Alexia: This fits Q-learning, but seems totally unecessary
