@@ -217,7 +217,7 @@ def cosine_schedule_with_warmup_lr_lambda(
 def init_train_state(config: PretrainConfig, train_metadata: PuzzleDatasetMetadata, rank: int, world_size: int):
     # Estimated total training steps
     total_steps = int(config.epochs * train_metadata.total_groups * train_metadata.mean_puzzle_examples / config.global_batch_size)
-
+    print(config.epochs, train_metadata.total_groups ,train_metadata.mean_puzzle_examples, config.global_batch_size)
     # Model
     model, optimizers, optimizer_lrs = create_model(config, train_metadata, rank=rank, world_size=world_size)
 
@@ -408,7 +408,7 @@ def evaluate(
 
             # Aggregate metrics
             set_id = set_ids[set_name]
-
+            
             if metric_values is None:
                 metric_keys = list(
                     sorted(metrics.keys())
@@ -451,8 +451,15 @@ def evaluate(
 
                 # Postprocess
                 for set_name, m in reduced_metrics.items():
+                    
                     count = m.pop("count")
-                    reduced_metrics[set_name] = {k: v / count for k, v in m.items()}
+                    dic = {k: v / count for k, v in m.items()}
+                    for k, v in dic.items():
+                        if k.startswith("count_"):
+                            dic["exact_accuracy_"+k[6:]] = dic["exact_accuracy_"+k[6:]]/min(v,1)
+
+                    reduced_metrics[set_name] = dic
+                    print(reduced_metrics)
 
         # Run evaluators
         if rank == 0:
@@ -530,7 +537,16 @@ def load_synced_config(hydra_config: DictConfig, rank: int, world_size: int) -> 
         dist.broadcast_object_list(objects, src=0)
 
     return objects[0]  # type: ignore
-
+import random
+import numpy as np
+def seed_everything(seed: int = 42):
+    random.seed(seed)
+    np.random.seed(seed)
+    os.environ["PYTHONHASHSEED"] = str(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed(seed)  # type: ignore
+    torch.backends.cudnn.deterministic = True  # type: ignore
+    torch.backends.cudnn.benchmark = True  # type: ignore
 
 @hydra.main(config_path="config", config_name="cfg_pretrain", version_base=None)
 def launch(hydra_config: DictConfig):
@@ -558,8 +574,8 @@ def launch(hydra_config: DictConfig):
     config = load_synced_config(hydra_config, rank=RANK, world_size=WORLD_SIZE)
 
     # Seed RNGs to ensure consistency
-    torch.random.manual_seed(config.seed + RANK)
-
+    #torch.random.manual_seed(config.seed + RANK)
+    seed_everything(config.seed+RANK)
     # Dataset
     train_epochs_per_iter = config.eval_interval if config.eval_interval is not None else config.epochs
     total_iters = config.epochs // train_epochs_per_iter

@@ -48,7 +48,8 @@ class DataProcessConfig(BaseModel):
     num_examples: int = 1
     n_operands: int = 3
     max_digits: int = 3
-    ood_operand_ranges: Optional[list] = None  # List of (start, end) tuples for each operand's OOD range
+    test_size: int=1000
+    ood_operator_combinations: Optional[list] = None  # List of operator combination strings like "+-m" or "M+-"
 
 
 def number_to_digits(num, max_digits):
@@ -56,7 +57,7 @@ def number_to_digits(num, max_digits):
     num_str = str(num).zfill(max_digits)  # Pad with leading zeros
     return [int(d) for d in num_str]
 
-def create_op_data(sample_size, num_examples, n_operands, max_digits, ood_operand_ranges=None, is_test=False):
+def create_op_data(sample_size, num_examples, n_operands, max_digits, ood_operator_combinations=None, is_test=False):
     # Calculate the maximum value based on number of digits
     max_value = 10 ** max_digits
     min_operand = 0
@@ -66,21 +67,56 @@ def create_op_data(sample_size, num_examples, n_operands, max_digits, ood_operan
     max_seq_len = n_operands * max_digits + (n_operands - 1) + max_digits
     inputs = []
     labels = np.zeros((sample_size, max_digits))  # Store digit sequences for answers
-    ood_operand_ranges = [list(map(int,s.split(','))) for s in  ood_operand_ranges[0][1:-1].split('],[')]
-    print(ood_operand_ranges)
-    def generate_operand(operand_idx, use_ood=False):
-        if use_ood and ood_operand_ranges and operand_idx < len(ood_operand_ranges):
-            ood_start, ood_end = ood_operand_ranges[operand_idx]
-            return np.random.randint(ood_start, ood_end + 1)
+    # Parse operator combinations if provided
+    ood_op_sets = []
+    if ood_operator_combinations:
+        for combo_str in ood_operator_combinations[0].split(','):
+            # Parse combinations like "+-m" -> ["add", "sub", "min"]
+            op_set = []
+            for char in combo_str:
+                if char == '+':
+                    op_set.append('add')
+                elif char == '-':
+                    op_set.append('sub')
+                elif char == 'm':
+                    op_set.append('min')
+                elif char == 'M':
+                    op_set.append('max')
+            ood_op_sets.append(op_set)
+    
+    print(f"OOD operator combinations: {ood_op_sets}")
+    
+    def generate_operand():
+        return np.random.randint(min_operand, max_value)
+    
+    def generate_operators(use_ood=False):
+        """Generate operator sequence based on OOD settings"""
+        if use_ood and ood_op_sets:
+            # Choose one of the OOD operator combinations
+            chosen_ood_set = np.random.choice(len(ood_op_sets))
+            ood_ops = ood_op_sets[chosen_ood_set]
+            # Generate operators from the OOD set
+            return np.random.choice(ood_ops, size=n_operands - 1)
         else:
-            # Generate from normal range, excluding OOD ranges
-            if ood_operand_ranges and operand_idx < len(ood_operand_ranges) and not use_ood:
-                ood_start, ood_end = ood_operand_ranges[operand_idx]
-                # Create list of valid values excluding OOD range
-                valid_values = list(range(min_operand, ood_start)) + list(range(ood_end + 1, max_value))
-                if valid_values:
-                    return np.random.choice(valid_values)
-            return np.random.randint(min_operand, max_value)
+            # Generate from all operators, excluding OOD combinations
+            if ood_op_sets and not use_ood:
+                # Create valid operators by excluding OOD combinations
+                # For simplicity, we'll generate random operators and check if they form an OOD combination
+                max_attempts = 100
+                for _ in range(max_attempts):
+                    ops = np.random.choice(primitive_ops, size=n_operands - 1)
+                    # Check if this combination matches any OOD set
+                    is_ood_combo = False
+                    for ood_set in ood_op_sets:
+                        if len(ood_set) == len(ops) and all(op in ood_set for op in ops):
+                            is_ood_combo = True
+                            break
+                    if not is_ood_combo:
+                        return ops
+                # If we can't find non-OOD combination, fall back to random
+                return np.random.choice(primitive_ops, size=n_operands - 1)
+            else:
+                return np.random.choice(primitive_ops, size=n_operands - 1)
 
     def calculate_sequential_result(nums, ops):
         result = nums[0]
@@ -118,8 +154,8 @@ def create_op_data(sample_size, num_examples, n_operands, max_digits, ood_operan
         #     example_sequences.append(sequence)
 
         # 1개의 쿼리 생성 (test uses OOD if specified)
-        query_nums = np.array([generate_operand(k, use_ood=is_test) for k in range(n_operands)])
-        query_ops = np.random.choice(primitive_ops, size=n_operands - 1)
+        query_nums = np.array([generate_operand() for _ in range(n_operands)])
+        query_ops = generate_operators(use_ood=is_test)
 
         # Calculate sequential result
         query_answer = calculate_sequential_result(query_nums, query_ops)
@@ -158,22 +194,22 @@ def create_symbolic_dataset(split: str, config: DataProcessConfig):
 
     # Determine if this is test split (for OOD operand ranges)
     is_test = (split == "test")
-
+    sample_size = config.sample_size if not is_test else config.test_size
     # Generate single dataset with mixed operations
-    X, y = create_op_data(config.sample_size, config.num_examples,
+    X, y = create_op_data(sample_size, config.num_examples,
                          config.n_operands, config.max_digits,
-                         config.ood_operand_ranges, is_test)
-
-    flatten_inputs = X.reshape(config.sample_size, -1)
+                         config.ood_operator_combinations, is_test)
+    
+    flatten_inputs = X.reshape(sample_size, -1)
     flatten_labels = np.ones_like(flatten_inputs) * -100
 
     # Set labels for the answer digits (at mask token positions)
-    for i in range(config.sample_size):
+    for i in range(sample_size):
         # Find the positions of mask tokens and replace them with actual answer digits
         mask_positions = np.where(flatten_inputs[i] == mask_idx)[0]
         if len(mask_positions) >= len(y[i]):
             flatten_labels[i, mask_positions[:len(y[i])]] = y[i]
-
+    
     data = {"mixed_ops": (flatten_inputs, flatten_labels)}
 
     results = {k: [] for k in ["inputs", "labels", "puzzle_identifiers", "puzzle_indices", "group_indices"]}
@@ -182,18 +218,19 @@ def create_symbolic_dataset(split: str, config: DataProcessConfig):
 
     results["puzzle_indices"].append(0)
     results["group_indices"].append(0)
-    for op_comb, (inputs, labels) in data.items():
-        for orig_inp, orig_out in zip(inputs, labels):
-            results["inputs"].append(orig_inp)
-            results["labels"].append(orig_out)
+    #for (inputs, labels) in data.values():
+    for orig_inp, orig_out in zip(flatten_inputs, flatten_labels):
+        results["inputs"].append(orig_inp)
+        results["labels"].append(orig_out)
 
-            example_id += 1
-            puzzle_id += 1
+        example_id += 1
+        puzzle_id += 1
 
-            results["puzzle_indices"].append(example_id)
-            results["puzzle_identifiers"].append(0)
+        results["puzzle_indices"].append(example_id)
+        results["puzzle_identifiers"].append(0)
 
         results["group_indices"].append(puzzle_id)
+    
 
     def _seq_to_numpy(seq):
         arr = np.concatenate(seq).reshape(len(seq), -1)

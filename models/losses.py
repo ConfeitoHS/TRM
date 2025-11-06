@@ -57,7 +57,7 @@ class ACTLossHead(nn.Module):
         # B x SeqLen x D
         new_carry, outputs = self.model(**model_kwargs)
         labels = new_carry.current_data["labels"]
-
+       
         with torch.no_grad():
             # Preds
             outputs["preds"] = torch.argmax(outputs["logits"], dim=-1)
@@ -72,6 +72,11 @@ class ACTLossHead(nn.Module):
             
             # Metrics (halted)
             valid_metrics = new_carry.halted & (loss_counts > 0)
+            # operands count 
+            inputs = new_carry.current_data["inputs"].detach()
+            operands_count = ((10.0<=inputs) & (inputs<14)).sum(-1)
+            
+
             metrics = {
                 "count": valid_metrics.sum(),
                 
@@ -81,6 +86,11 @@ class ACTLossHead(nn.Module):
                 "q_halt_accuracy": (valid_metrics & ((outputs["q_halt_logits"] >= 0) == seq_is_correct)).sum(),
                 "steps":          torch.where(valid_metrics, new_carry.steps, 0).sum(),
             }
+
+            for i in range(1, 11):
+                metrics[f"count_{i}"] = torch.where(valid_metrics, operands_count == i, 0).sum()
+                metrics[f"accuracy_{i}"] = torch.where(valid_metrics & (operands_count == i), (is_correct.to(torch.float32) / loss_divisor).sum(-1), 0).sum()
+                metrics[f"exact_accuracy_{i}"] = (valid_metrics & (operands_count == i) & seq_is_correct).sum()
 
         # Losses
 
