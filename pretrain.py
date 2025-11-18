@@ -23,8 +23,7 @@ from puzzle_dataset import PuzzleDataset, PuzzleDatasetConfig, PuzzleDatasetMeta
 from utils.functions import load_model_class, get_model_source_path
 from models.sparse_embedding import CastedSparseEmbeddingSignSGD_Distributed
 from models.ema import EMAHelper
-
-
+from models.losses import LENGEN
 class LossConfig(pydantic.BaseModel):
     model_config = pydantic.ConfigDict(extra='allow')
     name: str
@@ -451,8 +450,32 @@ def evaluate(
 
                 # Postprocess
                 for set_name, m in reduced_metrics.items():
+                    
                     count = m.pop("count")
-                    reduced_metrics[set_name] = {k: v / count for k, v in m.items()}
+                    dic = {k: v / count for k, v in m.items()}
+                    
+                    if LENGEN:             
+                        rr = []
+                        dd = []
+                        for k, v in dic.items():
+                            if k.startswith("count_") and v>0:
+                                dic["exact_accuracy_"+k[6:]] = dic["exact_accuracy_"+k[6:]]/v
+                                rr.append([int(k[6:]), dic["exact_accuracy_"+k[6:]]])
+                            if k.startswith("digit_len_count_") and v>0:
+                                dic["exact_accuracy_digit_"+k[16 :]] = dic["exact_accuracy_digit_"+k[16:]]/v
+                                dd.append([int(k[16:]), dic["exact_accuracy_digit_"+k[16:]]])           
+                        for i in range(1,100):
+                            if f"exact_accuracy_{i}" in dic:
+                                dic.pop(f"exact_accuracy_{i}")
+                                dic.pop(f"count_{i}")
+                            if f"exact_accuracy_digit_{i}" in dic:
+                                dic.pop(f"exact_accuracy_digit_{i}")
+                                dic.pop(f"digit_len_count_{i}")
+                                
+                        dic["len_accuracies"]=wandb.plot.line(wandb.Table(data=rr,columns = ["operators", "accuracy"]),"operators", "accuracy")
+                        dic["digit_accuracies"]=wandb.plot.line(wandb.Table(data=dd,columns = ["digit length", "accuracy"]),"digit length", "accuracy")
+                    reduced_metrics[set_name] = dic
+                    #print(reduced_metrics)
 
         # Run evaluators
         if rank == 0:
